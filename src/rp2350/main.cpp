@@ -9,7 +9,10 @@
 #include "btstack.h"
 #include "bridge_ble.h"
 #include "bridge_state.h"
+#include "bridge_controls.h"
+#include "bridge_display.h"
 #include "bridge_usb.h"
+#include "ble/le_device_db.h"
 
 namespace {
 
@@ -19,6 +22,7 @@ constexpr uint32_t kRetryMs = 30000;
 constexpr uint32_t kConnectTimeoutMs = 30000;
 constexpr uint32_t kBleScanMs = 5000;
 constexpr size_t kKnownDevices = 16;
+constexpr uint32_t kAdvertisementLogIntervalMs = 5000;
 
 enum class Transport : uint8_t { Classic, Ble };
 
@@ -27,6 +31,7 @@ struct Device {
     bool pending = false;
     bool descriptor = false;
     bool hidStarted = false;
+    bool securityPairing = false;
     uint8_t buttons = 0;
     uint32_t reports = 0;
     uint32_t keyboardReports = 0;
@@ -56,6 +61,8 @@ struct UsbEvent {
 Device devices[kDevices];
 KnownDevice known[kKnownDevices];
 KnownDevice knownBle[kKnownDevices];
+KnownDevice advertisementLog[kKnownDevices];
+size_t nextAdvertisementLog = 0;
 bridge::State state;
 UsbEvent queue[kQueueSize];
 size_t queueHead = 0;
@@ -70,12 +77,32 @@ bool bleScanning = false;
 bool bleScanNext = true;
 uint32_t bleScanEnd = 0;
 uint32_t nextIdentityLookup = 0;
+bool identityLookupPending = false;
+uint32_t identityGeneration = 0;
+uint32_t lookupGeneration = 0;
+bd_addr_t lookupAddress = {};
+bd_addr_type_t lookupType = BD_ADDR_TYPE_UNKNOWN;
 bool connecting = false;
 bool candidateValid = false;
 bd_addr_t candidate;
 uint32_t nextScan = 0;
 uint8_t descriptors[4096];
 uint8_t bleDescriptors[4096];
+bool pairingEnabled = false;
+bool approvalActive = false;
+Transport approvalTransport = Transport::Classic;
+bd_addr_t approvalAddress = {};
+bd_addr_type_t approvalType = BD_ADDR_TYPE_UNKNOWN;
+uint32_t approvalUntil = 0;
+bool approvedValid = false;
+bd_addr_t approvedAddress = {};
+bool lookupHid = false;
+uint32_t pairingUntil = 0;
+bool deletingBonds = false;
+uint32_t deleteStarted = 0;
+bridge::Menu menu;
+const char* message = "";
+bridge::Button button;
 btstack_packet_callback_registration_t hciRegistration;
 btstack_packet_callback_registration_t smRegistration;
 
@@ -100,6 +127,99 @@ void logf(const char* format, ...) {
 
 bool elapsed(uint32_t now, uint32_t until) {
     return static_cast<int32_t>(now - until) >= 0;
+}
+
+bool classicBonded(const bd_addr_t address) {
+    link_key_t key;
+    link_key_type_t type;
+    bd_addr_t copy;
+    memcpy(copy, address, sizeof(copy));
+    const bool found = gap_get_link_key_for_bd_addr(copy, key, &type);
+    memset(key, 0, sizeof(key));
+    return found;
+}
+
+int classicBondCount() {
+    btstack_link_key_iterator_t iterator;
+    if (!gap_link_key_iterator_init(&iterator)) return -1;
+    bd_addr_t address;
+    link_key_t key;
+    link_key_type_t type;
+    int count = 0;
+    while (gap_link_key_iterator_get_next(&iterator, address, key, &type)) ++count;
+    memset(key, 0, sizeof(key));
+    gap_link_key_iterator_done(&iterator);
+    return count;
+}
+
+bool bleBondedAddress(bd_addr_type_t addressType, const bd_addr_t address) {
+    for (int i = 0; i < le_device_db_max_count(); ++i) {
+        int storedType = BD_ADDR_TYPE_UNKNOWN;
+        bd_addr_t storedAddress;
+        sm_key_t irk;
+        le_device_db_info(i, &storedType, storedAddress, irk);
+        const bool sameAddressType = storedType == static_cast<int>(addressType);
+        const bool sameIdentityType =
+            (addressType == BD_ADDR_TYPE_LE_RANDOM &&
+             storedType == BD_ADDR_TYPE_LE_RANDOM_IDENTITY) ||
+            (addressType == BD_ADDR_TYPE_LE_RANDOM_IDENTITY &&
+             storedType == BD_ADDR_TYPE_LE_RANDOM) ||
+            (addressType == BD_ADDR_TYPE_LE_PUBLIC &&
+             storedType == BD_ADDR_TYPE_LE_PUBLIC_IDENTITY) ||
+            (addressType == BD_ADDR_TYPE_LE_PUBLIC_IDENTITY &&
+             storedType == BD_ADDR_TYPE_LE_PUBLIC);
+        const bool matches = (sameAddressType || sameIdentityType) &&
+                             memcmp(storedAddress, address, sizeof(storedAddress)) == 0;
+        memset(irk, 0, sizeof(irk));
+        if (matches) return true;
+    }
+    return false;
+}
+
+bool classicAllowed(const bd_addr_t address) {
+    return classicBonded(address) ||
+           (pairingEnabled && approvedValid && memcmp(address, approvedAddress, 6) == 0);
+}
+
+bool classicPairingAllowed(const bd_addr_t address) {
+    return pairingEnabled && !deletingBonds && approvedValid &&
+           memcmp(address, approvedAddress, 6) == 0;
+}
+
+void setPairing(bool enabled, uint32_t now) {
+    if (deletingBonds || !stackReady) {
+        logf("ERROR: Bluetooth unavailable for pairing\r\n");
+        return;
+    }
+    pairingEnabled = enabled;
+    approvalActive = false;
+    approvedValid = false;
+    ++identityGeneration;
+    pairingUntil = now + 120000;
+    gap_set_bondable_mode(enabled ? 1 : 0);
+    gap_discoverable_control(enabled ? 1 : 0);
+    if (!enabled) {
+        hci_con_handle_t handles[kDevices + 1];
+        size_t count = 0;
+        for (const auto& device : devices) {
+            if (device.used && device.transport == Transport::Ble && device.securityPairing &&
+                device.handle != HCI_CON_HANDLE_INVALID) handles[count++] = device.handle;
+        }
+        if (pairing != Pairing::None && pairingTransport == Transport::Classic) {
+            const auto* connection = hci_connection_for_bd_addr_and_type(pairingAddress, BD_ADDR_TYPE_ACL);
+            if (connection && connection->con_handle != HCI_CON_HANDLE_INVALID)
+                handles[count++] = connection->con_handle;
+        }
+        pairing = Pairing::None;
+        for (size_t i = 0; i < count; ++i) {
+            const uint8_t result = gap_disconnect(handles[i]);
+            if (result && result != ERROR_CODE_COMMAND_DISALLOWED)
+                logf("ERROR: pairing cancellation failed: 0x%02x\r\n", result);
+        }
+    }
+    candidateValid = false;
+    nextScan = now;
+    logf("Pairing mode: %s\r\n", enabled ? "on (120 seconds)" : "off");
 }
 
 void append(const UsbEvent& event) {
@@ -180,9 +300,9 @@ KnownDevice* remember(const bd_addr_t address) {
     return nullptr;
 }
 
-void defer(const bd_addr_t address) {
+void defer(const bd_addr_t address, uint32_t delay = kRetryMs) {
     KnownDevice* item = remember(address);
-    if (item) item->retryAt = to_ms_since_boot(get_absolute_time()) + kRetryMs;
+    if (item) item->retryAt = to_ms_since_boot(get_absolute_time()) + delay;
 }
 
 bool bleRetryReady(const bd_addr_t address, uint32_t now) {
@@ -194,7 +314,7 @@ bool bleRetryReady(const bd_addr_t address, uint32_t now) {
     return true;
 }
 
-void deferBle(const bd_addr_t address) {
+void deferBle(const bd_addr_t address, uint32_t delay = kRetryMs) {
     KnownDevice* target = nullptr;
     for (auto& item : knownBle) {
         if (item.used && memcmp(item.address, address, 6) == 0) {
@@ -209,10 +329,11 @@ void deferBle(const bd_addr_t address) {
     }
     target->used = true;
     memcpy(target->address, address, 6);
-    target->retryAt = to_ms_since_boot(get_absolute_time()) + kRetryMs;
+    target->retryAt = to_ms_since_boot(get_absolute_time()) + delay;
 }
 
 void beginConnect(const bd_addr_t address) {
+    if (deletingBonds || !classicAllowed(address)) return;
     int index = freeDevice();
     if (index < 0 || connecting || deviceForAddress(address) >= 0) return;
     Device& device = devices[index];
@@ -239,7 +360,7 @@ int8_t clampAxis(int32_t value) {
 
 void inputReport(size_t slot, const uint8_t* descriptor, uint16_t descriptorSize,
                  const uint8_t* report, uint16_t length) {
-    if (quarantine) return;
+    if (quarantine || deletingBonds) return;
     if (!length || !descriptor || !descriptorSize) {
         logf("ERROR: invalid HID input report\r\n");
         return;
@@ -304,9 +425,12 @@ void hidEvent(uint8_t packetType, uint16_t, uint8_t* packet, uint16_t) {
     switch (hci_event_hid_meta_get_subevent_code(packet)) {
     case HID_SUBEVENT_INCOMING_CONNECTION: {
         const uint16_t cid = hid_subevent_incoming_connection_get_hid_cid(packet);
+        bd_addr_t address;
+        hid_subevent_incoming_connection_get_address(packet, address);
         int slot = freeDevice();
         if (hid_subevent_incoming_connection_get_status(packet) != ERROR_CODE_SUCCESS ||
-            slot < 0 || connecting || quarantine) {
+            slot < 0 || connecting || quarantine || deletingBonds ||
+            !classicAllowed(address)) {
             hid_host_decline_connection(cid);
             break;
         }
@@ -400,7 +524,7 @@ void hidEvent(uint8_t packetType, uint16_t, uint8_t* packet, uint16_t) {
 
 void beginBleConnect(const bd_addr_t address, bd_addr_type_t addressType) {
     const int slot = freeDevice();
-    if (slot < 0 || connecting || deviceForAddress(address) >= 0) return;
+    if (slot < 0 || connecting || deletingBonds || deviceForAddress(address) >= 0) return;
     Device& device = devices[slot];
     device = {};
     device.used = true;
@@ -418,6 +542,39 @@ void beginBleConnect(const bd_addr_t address, bd_addr_type_t addressType) {
         connecting = false;
         nextScan = to_ms_since_boot(get_absolute_time()) + 3000;
     }
+}
+
+void requestApproval(Transport transport, const bd_addr_t address, bd_addr_type_t type,
+                     uint32_t now) {
+    if (approvalActive || !pairingEnabled || deletingBonds || connecting) return;
+    approvalActive = true;
+    approvalTransport = transport;
+    approvalType = type;
+    memcpy(approvalAddress, address, sizeof(approvalAddress));
+    approvalUntil = now + 30000;
+    if (bleScanning) {
+        gap_stop_scan();
+        bleScanning = false;
+        bleScanNext = false;
+    }
+    logf("New %s device %s found. Short press or 'yes' pairs, 3 s or 'no' rejects\r\n",
+         transport == Transport::Ble ? "BLE" : "Classic", bd_addr_to_str(address));
+}
+
+void answerApproval(bool accept, uint32_t now) {
+    if (!approvalActive) return;
+    approvalActive = false;
+    nextScan = now + 500;
+    if (!accept || !pairingEnabled || deletingBonds) {
+        if (approvalTransport == Transport::Ble) deferBle(approvalAddress, 60000);
+        else defer(approvalAddress, 60000);
+        logf("Pairing candidate rejected\r\n");
+        return;
+    }
+    approvedValid = true;
+    memcpy(approvedAddress, approvalAddress, sizeof(approvedAddress));
+    if (approvalTransport == Transport::Ble) beginBleConnect(approvalAddress, approvalType);
+    else beginConnect(approvalAddress);
 }
 
 void bleHidEvent(uint8_t, uint16_t, uint8_t* packet, uint16_t) {
@@ -483,6 +640,10 @@ void bleHidEvent(uint8_t, uint16_t, uint8_t* packet, uint16_t) {
 void bleStartHid(hci_con_handle_t handle, uint8_t status) {
     const int slot = deviceForHandle(handle);
     if (slot < 0 || !devices[slot].pending) return;
+    if (deletingBonds) {
+        gap_disconnect(handle);
+        return;
+    }
     if (status != ERROR_CODE_SUCCESS) {
         logf("ERROR: BLE security failed: 0x%02x\r\n", status);
         gap_disconnect(handle);
@@ -501,11 +662,31 @@ void bleStartHid(hci_con_handle_t handle, uint8_t status) {
 void securityEvent(uint8_t packetType, uint16_t, uint8_t* packet, uint16_t) {
     if (packetType != HCI_EVENT_PACKET) return;
     switch (hci_event_packet_get_type(packet)) {
+    case SM_EVENT_PAIRING_STARTED:
+        {
+        const auto handle = sm_event_pairing_started_get_handle(packet);
+        const int slot = deviceForHandle(handle);
+        if (slot >= 0) devices[slot].securityPairing = true;
+        if (!pairingEnabled || deletingBonds) {
+            logf("ERROR: BLE pairing blocked\r\n");
+            sm_bonding_decline(handle);
+            gap_disconnect(handle);
+        }
+        break;
+        }
     case SM_EVENT_JUST_WORKS_REQUEST:
-        sm_just_works_confirm(sm_event_just_works_request_get_handle(packet));
-        logf("BLE Just Works pairing accepted\r\n");
+        if (pairingEnabled && !deletingBonds) {
+            sm_just_works_confirm(sm_event_just_works_request_get_handle(packet));
+            logf("BLE Just Works pairing accepted\r\n");
+        } else {
+            sm_bonding_decline(sm_event_just_works_request_get_handle(packet));
+        }
         break;
     case SM_EVENT_NUMERIC_COMPARISON_REQUEST:
+        if (!pairingEnabled || deletingBonds) {
+            sm_bonding_decline(sm_event_numeric_comparison_request_get_handle(packet));
+            break;
+        }
         pairing = Pairing::Confirm;
         pairingTransport = Transport::Ble;
         pairingHandle = sm_event_numeric_comparison_request_get_handle(packet);
@@ -513,6 +694,10 @@ void securityEvent(uint8_t packetType, uint16_t, uint8_t* packet, uint16_t) {
         nextPrompt = 0;
         break;
     case SM_EVENT_PASSKEY_DISPLAY_NUMBER:
+        if (!pairingEnabled || deletingBonds) {
+            sm_bonding_decline(sm_event_passkey_display_number_get_handle(packet));
+            break;
+        }
         pairing = Pairing::Display;
         pairingTransport = Transport::Ble;
         pairingHandle = sm_event_passkey_display_number_get_handle(packet);
@@ -520,37 +705,88 @@ void securityEvent(uint8_t packetType, uint16_t, uint8_t* packet, uint16_t) {
         nextPrompt = 0;
         break;
     case SM_EVENT_PASSKEY_INPUT_NUMBER:
+        if (!pairingEnabled || deletingBonds) {
+            sm_bonding_decline(sm_event_passkey_input_number_get_handle(packet));
+            break;
+        }
         pairing = Pairing::Passkey;
         pairingTransport = Transport::Ble;
         pairingHandle = sm_event_passkey_input_number_get_handle(packet);
         nextPrompt = 0;
         break;
     case SM_EVENT_PAIRING_COMPLETE:
+        {
+        const int slot = deviceForHandle(sm_event_pairing_complete_get_handle(packet));
+        if (slot >= 0) devices[slot].securityPairing = false;
         pairing = Pairing::None;
-        if (sm_event_pairing_complete_get_status(packet) != ERROR_CODE_SUCCESS) {
+        const uint8_t status = sm_event_pairing_complete_get_status(packet);
+        if (status != ERROR_CODE_SUCCESS) {
             logf("ERROR: BLE pairing reason: 0x%02x\r\n",
                  sm_event_pairing_complete_get_reason(packet));
+        } else {
+            logf("BLE pairing complete; stored bonds: %d\r\n", le_device_db_count());
+            if (pairingEnabled) {
+                setPairing(false, to_ms_since_boot(get_absolute_time()));
+                menu.showStatus();
+            }
         }
         bleStartHid(sm_event_pairing_complete_get_handle(packet),
-                    sm_event_pairing_complete_get_status(packet));
+                    status);
         break;
+        }
     case SM_EVENT_REENCRYPTION_COMPLETE:
+        logf("BLE bond re-encryption: %s (0x%02x)\r\n",
+             sm_event_reencryption_complete_get_status(packet) == ERROR_CODE_SUCCESS
+                 ? "success" : "failed",
+             sm_event_reencryption_complete_get_status(packet));
         bleStartHid(sm_event_reencryption_complete_get_handle(packet),
                     sm_event_reencryption_complete_get_status(packet));
         break;
     case SM_EVENT_IDENTITY_RESOLVING_SUCCEEDED:
-        if (bleScanning && !connecting && !quarantine &&
-            sm_event_identity_resolving_succeeded_get_handle(packet) == 0) {
+        if (sm_event_identity_resolving_succeeded_get_handle(packet) == HCI_CON_HANDLE_INVALID &&
+            identityLookupPending) {
             bd_addr_t address;
             sm_event_identity_resolving_succeeded_get_address(packet, address);
-            if (deviceForAddress(address) >= 0 ||
-                !bleRetryReady(address, to_ms_since_boot(get_absolute_time()))) break;
             const auto type = static_cast<bd_addr_type_t>(
                 sm_event_identity_resolving_succeeded_get_addr_type(packet));
+            const bool valid = lookupGeneration == identityGeneration &&
+                type == lookupType && memcmp(address, lookupAddress, 6) == 0;
+            bd_addr_t identityAddress;
+            sm_event_identity_resolving_succeeded_get_identity_address(packet, identityAddress);
+            identityLookupPending = false;
+            if (!valid || !bleScanning || connecting || quarantine || deletingBonds ||
+                approvalActive) break;
+            logf("BLE identity resolved: %s -> %s\r\n", bd_addr_to_str(address),
+                 bd_addr_to_str(identityAddress));
+            if (deviceForAddress(identityAddress) >= 0 ||
+                !bleRetryReady(identityAddress, to_ms_since_boot(get_absolute_time()))) break;
             gap_stop_scan();
             bleScanning = false;
             bleScanNext = false;
             beginBleConnect(address, type);
+        }
+        break;
+    case SM_EVENT_IDENTITY_RESOLVING_FAILED:
+        if (sm_event_identity_resolving_failed_get_handle(packet) == HCI_CON_HANDLE_INVALID &&
+            identityLookupPending) {
+            identityLookupPending = false;
+            logf("BLE identity unresolved: %s hid=%u\r\n", bd_addr_to_str(lookupAddress),
+                 lookupHid ? 1u : 0u);
+            if (lookupGeneration == identityGeneration && bleScanning &&
+                bleBondedAddress(lookupType, lookupAddress) && !connecting &&
+                !quarantine && !deletingBonds && !approvalActive) {
+                logf("BLE stored identity matched directly: %s\r\n",
+                     bd_addr_to_str(lookupAddress));
+                gap_stop_scan();
+                bleScanning = false;
+                bleScanNext = false;
+                beginBleConnect(lookupAddress, lookupType);
+            } else if (lookupHid && lookupGeneration == identityGeneration && bleScanning &&
+                !connecting && !quarantine && !deletingBonds && !approvalActive &&
+                deviceForAddress(lookupAddress) < 0) {
+                requestApproval(Transport::Ble, lookupAddress, lookupType,
+                                to_ms_since_boot(get_absolute_time()));
+            }
         }
         break;
     default:
@@ -573,6 +809,56 @@ bool isBleHidAdvertisement(const uint8_t* data, uint8_t length) {
     return false;
 }
 
+void logAdvertisement(const bd_addr_t address, bd_addr_type_t addressType,
+                      uint8_t eventType, int8_t rssi, bool hid, uint8_t length,
+                      const uint8_t* data, uint32_t now) {
+    KnownDevice* entry = nullptr;
+    for (auto& item : advertisementLog) {
+        if (item.used && memcmp(item.address, address, 6) == 0) {
+            entry = &item;
+            break;
+        }
+    }
+    if (entry && !elapsed(now, entry->retryAt)) return;
+    if (!entry) {
+        for (auto& item : advertisementLog) {
+            if (!item.used) {
+                entry = &item;
+                break;
+            }
+        }
+    }
+    if (!entry) {
+        entry = &advertisementLog[nextAdvertisementLog];
+        nextAdvertisementLog = (nextAdvertisementLog + 1) % kKnownDevices;
+    }
+    entry->used = true;
+    memcpy(entry->address, address, sizeof(entry->address));
+    entry->retryAt = now + kAdvertisementLogIntervalMs;
+    char name[18] = {};
+    ad_context_t iterator;
+    for (ad_iterator_init(&iterator, length, data); ad_iterator_has_more(&iterator);
+         ad_iterator_next(&iterator)) {
+        const uint8_t dataType = ad_iterator_get_data_type(&iterator);
+        if (dataType != BLUETOOTH_DATA_TYPE_SHORTENED_LOCAL_NAME &&
+            dataType != BLUETOOTH_DATA_TYPE_COMPLETE_LOCAL_NAME) continue;
+        const uint8_t* value = ad_iterator_get_data(&iterator);
+        const uint8_t nameLength = ad_iterator_get_data_len(&iterator);
+        size_t used = 0;
+        while (used < nameLength && used + 1 < sizeof(name) &&
+               value[used] >= 32 && value[used] <= 126) {
+            name[used] = static_cast<char>(value[used]);
+            ++used;
+        }
+        name[used] = 0;
+        break;
+    }
+    logf("BLE ADV %s type=%u event=%u rssi=%d hid=%u len=%u name='%s'\r\n",
+         bd_addr_to_str(address), static_cast<unsigned>(addressType),
+         static_cast<unsigned>(eventType), static_cast<int>(rssi), hid ? 1u : 0u,
+         static_cast<unsigned>(length), name[0] ? name : "-");
+}
+
 void loadBonds() {
     btstack_link_key_iterator_t iterator;
     if (!gap_link_key_iterator_init(&iterator)) {
@@ -587,6 +873,8 @@ void loadBonds() {
     }
     memset(key, 0, sizeof(key));
     gap_link_key_iterator_done(&iterator);
+    logf("Stored bonds: Classic %d, BLE %d\r\n", classicBondCount(),
+         le_device_db_count());
 }
 
 void hciEvent(uint8_t packetType, uint16_t, uint8_t* packet, uint16_t) {
@@ -600,32 +888,46 @@ void hciEvent(uint8_t packetType, uint16_t, uint8_t* packet, uint16_t) {
         }
         break;
     case GAP_EVENT_ADVERTISING_REPORT: {
-        if (!bleScanning || connecting || quarantine) break;
+        if (!bleScanning || connecting || quarantine || deletingBonds || approvalActive) break;
         const uint8_t type = gap_event_advertising_report_get_advertising_event_type(packet);
-        if (type != 0 && type != 1 && type != 4) break;
         const uint8_t* data = gap_event_advertising_report_get_data(packet);
         const uint8_t length = gap_event_advertising_report_get_data_length(packet);
         bd_addr_t address;
         gap_event_advertising_report_get_address(packet, address);
-        if (deviceForAddress(address) >= 0 ||
-            !bleRetryReady(address, to_ms_since_boot(get_absolute_time()))) break;
         const auto addressType = static_cast<bd_addr_type_t>(
             gap_event_advertising_report_get_address_type(packet));
-        if (!isBleHidAdvertisement(data, length)) {
-            const uint32_t now = to_ms_since_boot(get_absolute_time());
-            if (type == 1 && elapsed(now, nextIdentityLookup)) {
-                const int result = sm_address_resolution_lookup(addressType, address);
-                if (result != 0 && result != BTSTACK_BUSY) {
-                    logf("ERROR: BLE identity lookup failed: %d\r\n", result);
-                }
-                nextIdentityLookup = now + 500;
-            }
+        const bool hidAdvertisement = isBleHidAdvertisement(data, length);
+        const uint32_t now = to_ms_since_boot(get_absolute_time());
+        logAdvertisement(address, addressType, type,
+                         gap_event_advertising_report_get_rssi(packet),
+                         hidAdvertisement, length, data, now);
+        if (type != 0 && type != 1 && type != 4) break;
+        if (deviceForAddress(address) >= 0 ||
+            !bleRetryReady(address, now)) break;
+        if (bleBondedAddress(addressType, address)) {
+            logf("BLE bonded address found: %s type=%u\r\n", bd_addr_to_str(address),
+                 static_cast<unsigned>(addressType));
+            gap_stop_scan();
+            bleScanning = false;
+            bleScanNext = false;
+            beginBleConnect(address, addressType);
             break;
         }
-        gap_stop_scan();
-        bleScanning = false;
-        bleScanNext = false;
-        beginBleConnect(address, addressType);
+        const bool randomAddress = addressType == BD_ADDR_TYPE_LE_RANDOM;
+        if (!identityLookupPending && (hidAdvertisement || type == 1 || randomAddress) &&
+            elapsed(now, nextIdentityLookup)) {
+            identityLookupPending = true;
+            lookupHid = hidAdvertisement;
+            lookupGeneration = identityGeneration;
+            lookupType = addressType;
+            memcpy(lookupAddress, address, sizeof(lookupAddress));
+            const int result = sm_address_resolution_lookup(addressType, address);
+            if (result != 0) identityLookupPending = false;
+            if (result != 0 && result != BTSTACK_BUSY) {
+                logf("ERROR: BLE identity lookup failed: %d\r\n", result);
+            }
+            nextIdentityLookup = now + 500;
+        }
         break;
     }
     case HCI_EVENT_META_GAP:
@@ -649,6 +951,8 @@ void hciEvent(uint8_t packetType, uint16_t, uint8_t* packet, uint16_t) {
                 nextScan = to_ms_since_boot(get_absolute_time()) + 3000;
             } else {
                 devices[slot].handle = gap_subevent_le_connection_complete_get_connection_handle(packet);
+                logf("BLE link connected for %s; requesting bond security\r\n",
+                     bd_addr_to_str(devices[slot].address));
                 sm_request_pairing(devices[slot].handle);
             }
         }
@@ -673,7 +977,7 @@ void hciEvent(uint8_t packetType, uint16_t, uint8_t* packet, uint16_t) {
         bd_addr_t address;
         gap_event_inquiry_result_get_bd_addr(packet, address);
         const uint32_t cod = gap_event_inquiry_result_get_class_of_device(packet);
-        if ((cod & 0x1f00) != 0x0500 || !(cod & 0xc0) ||
+        if (!pairingEnabled || deletingBonds || (cod & 0x1f00) != 0x0500 || !(cod & 0xc0) ||
             deviceForAddress(address) >= 0 || candidateValid) break;
         KnownDevice* item = remember(address);
         if (item && elapsed(to_ms_since_boot(get_absolute_time()), item->retryAt)) {
@@ -685,27 +989,43 @@ void hciEvent(uint8_t packetType, uint16_t, uint8_t* packet, uint16_t) {
     case GAP_EVENT_INQUIRY_COMPLETE:
         scanning = false;
         bleScanNext = true;
-        if (candidateValid) {
+        if (candidateValid && pairingEnabled && !deletingBonds && !approvalActive) {
             candidateValid = false;
-            beginConnect(candidate);
+            if (classicBonded(candidate)) beginConnect(candidate);
+            else requestApproval(Transport::Classic, candidate, BD_ADDR_TYPE_ACL,
+                                 to_ms_since_boot(get_absolute_time()));
         }
         nextScan = to_ms_since_boot(get_absolute_time()) + 500;
         break;
     case HCI_EVENT_PIN_CODE_REQUEST:
         pairingTransport = Transport::Classic;
         hci_event_pin_code_request_get_bd_addr(packet, pairingAddress);
+        if (!classicPairingAllowed(pairingAddress)) {
+            gap_pin_code_negative(pairingAddress);
+            break;
+        }
         pairing = Pairing::Pin;
         nextPrompt = 0;
         break;
     case HCI_EVENT_USER_PASSKEY_REQUEST:
         pairingTransport = Transport::Classic;
         hci_event_user_passkey_request_get_bd_addr(packet, pairingAddress);
+        if (!classicPairingAllowed(pairingAddress)) {
+            gap_ssp_passkey_negative(pairingAddress);
+            break;
+        }
         pairing = Pairing::Passkey;
         nextPrompt = 0;
         break;
     case HCI_EVENT_USER_PASSKEY_NOTIFICATION:
         pairingTransport = Transport::Classic;
         hci_event_user_passkey_notification_get_bd_addr(packet, pairingAddress);
+        if (!classicPairingAllowed(pairingAddress)) {
+            hci_connection_t* connection = hci_connection_for_bd_addr_and_type(
+                pairingAddress, BD_ADDR_TYPE_ACL);
+            if (connection) gap_disconnect(connection->con_handle);
+            break;
+        }
         pairingNumber = hci_event_user_passkey_notification_get_numeric_value(packet);
         pairing = Pairing::Display;
         nextPrompt = 0;
@@ -713,18 +1033,170 @@ void hciEvent(uint8_t packetType, uint16_t, uint8_t* packet, uint16_t) {
     case HCI_EVENT_USER_CONFIRMATION_REQUEST:
         pairingTransport = Transport::Classic;
         hci_event_user_confirmation_request_get_bd_addr(packet, pairingAddress);
+        if (!classicPairingAllowed(pairingAddress)) {
+            gap_ssp_confirmation_negative(pairingAddress);
+            break;
+        }
         pairingNumber = hci_event_user_confirmation_request_get_numeric_value(packet);
         pairing = Pairing::Confirm;
         nextPrompt = 0;
         break;
     case HCI_EVENT_SIMPLE_PAIRING_COMPLETE:
         pairing = Pairing::None;
-        logf("Pairing complete: status 0x%02x\r\n",
-             hci_event_simple_pairing_complete_get_status(packet));
+        {
+            bd_addr_t address;
+            hci_event_simple_pairing_complete_get_bd_addr(packet, address);
+            const uint8_t status = hci_event_simple_pairing_complete_get_status(packet);
+            logf("Classic pairing complete: status 0x%02x, bond %s\r\n", status,
+                 status == ERROR_CODE_SUCCESS && classicBonded(address) ? "stored" : "missing");
+            if (status == ERROR_CODE_SUCCESS && pairingEnabled &&
+                classicBonded(address)) {
+                setPairing(false, to_ms_since_boot(get_absolute_time()));
+                menu.showStatus();
+            }
+        }
         break;
     default:
         break;
     }
+}
+
+void beginDelete(uint32_t now) {
+    if (!stackReady || deletingBonds) {
+        logf("ERROR: Bluetooth not ready for bond deletion\r\n");
+        return;
+    }
+    setPairing(false, now);
+    deletingBonds = true;
+    deleteStarted = now;
+    pairing = Pairing::None;
+    candidateValid = false;
+    gap_discoverable_control(0);
+    gap_connectable_control(0);
+    if (bleScanning) {
+        gap_stop_scan();
+        bleScanning = false;
+    }
+    if (scanning) {
+        const int result = gap_inquiry_stop();
+        if (result != 0) logf("ERROR: cannot stop inquiry: %d\r\n", result);
+    }
+    for (auto& device : devices) {
+        if (!device.used) continue;
+        if (device.transport == Transport::Classic) {
+            hid_host_disconnect(device.cid);
+        } else if (device.handle == HCI_CON_HANDLE_INVALID) {
+            const uint8_t result = gap_connect_cancel();
+            if (result) logf("ERROR: BLE connect cancel: 0x%02x\r\n", result);
+        }
+    }
+    state.clearAll();
+    queueKeyboard();
+    queueMouse({0, 0, 0, 0, 0});
+    message = "TRENNEN...";
+    menu.showMessage();
+    logf("Disconnecting before deleting all bonds\r\n");
+}
+
+void manageDelete(uint32_t now) {
+    if (!deletingBonds) return;
+    hci_con_handle_t handles[kDevices + 4];
+    size_t handleCount = 0;
+    bool connections = false;
+    btstack_linked_list_iterator_t connectionsIterator;
+    hci_connections_get_iterator(&connectionsIterator);
+    while (btstack_linked_list_iterator_has_next(&connectionsIterator)) {
+        const auto* connection = reinterpret_cast<const hci_connection_t*>(
+            btstack_linked_list_iterator_next(&connectionsIterator));
+        connections = true;
+        if (connection->con_handle != HCI_CON_HANDLE_INVALID &&
+            connection->state != SEND_DISCONNECT && connection->state != SENT_DISCONNECT &&
+            connection->state != RECEIVED_DISCONNECTION_COMPLETE &&
+            handleCount < sizeof(handles) / sizeof(handles[0])) {
+            handles[handleCount++] = connection->con_handle;
+        }
+    }
+    for (size_t i = 0; i < handleCount; ++i) {
+        const uint8_t status = gap_disconnect(handles[i]);
+        if (status) logf("ERROR: disconnect failed: 0x%02x\r\n", status);
+    }
+    bool devicePending = false;
+    for (const auto& device : devices) devicePending |= device.used;
+    if (connections || devicePending || scanning) {
+        if (uint32_t(now - deleteStarted) < 20000) return;
+        logf("ERROR: bond deletion aborted: disconnect timed out\r\n");
+        message = "TRENNEN FEHLER";
+        deletingBonds = false;
+        gap_connectable_control(1);
+        return;
+    }
+    btstack_link_key_iterator_t iterator;
+    if (!gap_link_key_iterator_init(&iterator)) {
+        logf("ERROR: bond deletion aborted: cannot read Classic bonds\r\n");
+        message = "LESEN FEHLER";
+        deletingBonds = false;
+        gap_connectable_control(1);
+        return;
+    }
+    bd_addr_t addresses[kKnownDevices];
+    bd_addr_t address;
+    link_key_t key;
+    link_key_type_t type;
+    size_t count = 0;
+    bool tooMany = false;
+    while (gap_link_key_iterator_get_next(&iterator, address, key, &type)) {
+        if (count < kKnownDevices) memcpy(addresses[count++], address, sizeof(address));
+        else tooMany = true;
+    }
+    memset(key, 0, sizeof(key));
+    gap_link_key_iterator_done(&iterator);
+    if (tooMany) {
+        logf("ERROR: bond deletion aborted: too many Classic bonds\r\n");
+        message = "LISTE ZU GROSS";
+    } else {
+        for (size_t i = 0; i < count; ++i) gap_drop_link_key_for_bd_addr(addresses[i]);
+        for (int i = 0; i < le_device_db_max_count(); ++i) {
+            int addressType;
+            sm_key_t irk;
+            le_device_db_info(i, &addressType, address, irk);
+            if (addressType != BD_ADDR_TYPE_UNKNOWN) le_device_db_remove(i);
+            memset(irk, 0, sizeof(irk));
+        }
+        bool failed = le_device_db_count() != 0;
+        for (size_t i = 0; i < count; ++i) failed |= classicBonded(addresses[i]);
+        for (auto& item : known) item = {};
+        for (auto& item : knownBle) item = {};
+        if (failed) {
+            message = "LOESCHEN FEHLER";
+            logf("ERROR: some bonds could not be deleted\r\n");
+        } else {
+            message = "ALLE GELOESCHT";
+            logf("All Classic and BLE bonds deleted\r\n");
+        }
+    }
+    deletingBonds = false;
+    gap_connectable_control(1);
+    bleScanNext = true;
+    nextScan = now + 1000;
+}
+
+int answerConfirmation(bool accept) {
+    if (pairing != Pairing::Confirm) return -1;
+    int result;
+    if (pairingTransport == Transport::Ble) {
+        if (accept) {
+            sm_numeric_comparison_confirm(pairingHandle);
+            result = 0;
+        } else {
+            sm_bonding_decline(pairingHandle);
+            result = 0;
+        }
+    } else {
+        result = accept ? gap_ssp_confirmation_response(pairingAddress)
+                        : gap_ssp_confirmation_negative(pairingAddress);
+    }
+    if (result == 0) pairing = Pairing::None;
+    return result;
 }
 
 void pairingPrompt(uint32_t now) {
@@ -752,15 +1224,20 @@ void pairingPrompt(uint32_t now) {
 
 void handleCommand() {
     command[commandLength] = 0;
+    const uint32_t now = to_ms_since_boot(get_absolute_time());
     if (strcmp(command, "bootsel") == 0) {
         logf("Rebooting into BOOTSEL\r\n");
         reset_usb_boot(0, 0);
     }
     if (strcmp(command, "status") == 0) {
+        const int classicBonds = classicBondCount();
         logf("Bluetooth: %s, USB: %s, Classic scan: %s, BLE scan: %s\r\n",
              stackReady ? "ready" : "not ready",
              usb::mounted() ? "mounted" : "not mounted",
              scanning ? "yes" : "no", bleScanning ? "yes" : "no");
+        logf("Pairing mode: %s, bond deletion: %s\r\n",
+             pairingEnabled ? "on" : "off", deletingBonds ? "in progress" : "no");
+        logf("Stored bonds: Classic %d, BLE %d\r\n", classicBonds, le_device_db_count());
         for (const auto& device : devices) {
             if (device.used) {
                 logf("Device %s %s: %s\r\n",
@@ -786,6 +1263,26 @@ void handleCommand() {
         commandLength = 0;
         return;
     }
+    if (strcmp(command, "pair") == 0 || strcmp(command, "pair off") == 0) {
+        setPairing(strcmp(command, "pair") == 0, now);
+        commandLength = 0;
+        return;
+    }
+    if (strcmp(command, "unpair") == 0) {
+        if (deletingBonds) {
+            logf("ERROR: bond deletion in progress\r\n");
+        } else {
+            menu.confirmDelete();
+            logf("Delete ALL Classic and BLE bonds? Send 'delete yes' to confirm\r\n");
+        }
+        commandLength = 0;
+        return;
+    }
+    if (strcmp(command, "delete yes") == 0 && menu.screen() == bridge::Screen::ConfirmDelete) {
+        beginDelete(now);
+        commandLength = 0;
+        return;
+    }
     int result = -1;
     if (pairing == Pairing::Pin && strncmp(command, "pin ", 4) == 0 &&
         strlen(command + 4) >= 1 && strlen(command + 4) <= 16) {
@@ -806,19 +1303,14 @@ void handleCommand() {
                 result = gap_ssp_passkey_response(pairingAddress, number);
             }
         }
+    } else if (approvalActive && (strcmp(command, "yes") == 0 || strcmp(command, "no") == 0)) {
+        answerApproval(strcmp(command, "yes") == 0, to_ms_since_boot(get_absolute_time()));
+        commandLength = 0;
+        return;
     } else if (pairing == Pairing::Confirm && strcmp(command, "yes") == 0) {
-        if (pairingTransport == Transport::Ble) {
-            sm_numeric_comparison_confirm(pairingHandle);
-            result = 0;
-        } else {
-            result = gap_ssp_confirmation_response(pairingAddress);
-        }
+        result = answerConfirmation(true);
     } else if (pairing == Pairing::Confirm && strcmp(command, "no") == 0) {
-        if (pairingTransport == Transport::Ble) {
-            result = gap_disconnect(pairingHandle);
-        } else {
-            result = gap_ssp_confirmation_negative(pairingAddress);
-        }
+        result = answerConfirmation(false);
     }
     if (result == 0) {
         pairing = Pairing::None;
@@ -827,6 +1319,75 @@ void handleCommand() {
         logf("ERROR: invalid command or pairing response failed (%d)\r\n", result);
     }
     commandLength = 0;
+}
+
+void userInterface(uint32_t now) {
+    const bridge::ButtonAction action = button.update(display::pressed(), now);
+    if (approvalActive) {
+        if (action == bridge::ButtonAction::Ok) answerApproval(true, now);
+    } else if (pairing == Pairing::Confirm) {
+        if (action == bridge::ButtonAction::Ok) {
+            const int result = answerConfirmation(true);
+            if (result) logf("ERROR: pairing confirmation failed: %d\r\n", result);
+        }
+    } else if (action != bridge::ButtonAction::None && !deletingBonds) {
+        const auto result = menu.update(action);
+        if (result == bridge::MenuAction::TogglePairing) {
+            setPairing(!pairingEnabled, now);
+            if (pairingEnabled) menu.showPairing();
+        }
+        if (result == bridge::MenuAction::DeleteBonds) beginDelete(now);
+    }
+    if (menu.screen() == bridge::Screen::Pairing && !pairingEnabled)
+        menu.showStatus();
+    char line0[22] = {}, line1[22] = {}, line2[22] = {}, line3[22] = {};
+    bool home = false;
+    uint8_t connectedCount = 0;
+    if (approvalActive) {
+        snprintf(line0, sizeof(line0), "NEUES GERAET");
+        snprintf(line1, sizeof(line1), "%s", bd_addr_to_str(approvalAddress));
+        snprintf(line2, sizeof(line2), "KURZ: JA");
+        snprintf(line3, sizeof(line3), "USB: NEIN");
+    } else if (pairing != Pairing::None) {
+        snprintf(line0, sizeof(line0), "KOPPLUNG");
+        if (pairing == Pairing::Confirm || pairing == Pairing::Display)
+            snprintf(line1, sizeof(line1), "CODE: %06lu", static_cast<unsigned long>(pairingNumber));
+        else snprintf(line1, sizeof(line1), "PIN PER USB EINGEBEN");
+        if (pairing == Pairing::Confirm) {
+            snprintf(line2, sizeof(line2), "KURZ: JA");
+            snprintf(line3, sizeof(line3), "USB: NEIN");
+        } else if (pairing == Pairing::Display) {
+            snprintf(line2, sizeof(line2), "AM GERAET EINGEBEN");
+        }
+    } else if (menu.screen() == bridge::Screen::Status) {
+        for (const auto& device : devices)
+            if (device.used && device.descriptor) ++connectedCount;
+        home = true;
+    } else if (menu.screen() == bridge::Screen::Pairing) {
+        const uint32_t remaining = pairingEnabled && !elapsed(now, pairingUntil)
+            ? (pairingUntil - now + 999) / 1000 : 0;
+        snprintf(line0, sizeof(line0), "KOPPLUNG AKTIV");
+        snprintf(line1, sizeof(line1), "SUCHE: %lu SEK",
+                 static_cast<unsigned long>(remaining));
+        snprintf(line2, sizeof(line2), "KURZ: STOPP");
+    } else if (menu.screen() == bridge::Screen::Menu) {
+        snprintf(line0, sizeof(line0), "MENUE");
+        snprintf(line1, sizeof(line1), "%s%s", menu.item() == 0 ? ">" : " ",
+                 pairingEnabled ? "PAIR STOPPEN" : "KOPPELN");
+        snprintf(line2, sizeof(line2), "%sALLE ENTKOPPELN", menu.item() == 1 ? ">" : " ");
+        snprintf(line3, sizeof(line3), "%sZURUECK", menu.item() == 2 ? ">" : " ");
+    } else if (menu.screen() == bridge::Screen::ConfirmDelete) {
+        snprintf(line0, sizeof(line0), "ALLE ENTKOPPELN");
+        snprintf(line1, sizeof(line1), "SICHER?");
+        snprintf(line2, sizeof(line2), "%sNEIN", !menu.yes() ? ">" : " ");
+        snprintf(line3, sizeof(line3), "%sJA", menu.yes() ? ">" : " ");
+    } else {
+        snprintf(line0, sizeof(line0), "%s", message);
+        snprintf(line2, sizeof(line2), "%s", deletingBonds ? "BITTE WARTEN" : "KURZ: OK");
+    }
+    const char* lines[] = {line0, line1, line2, line3};
+    if (home) display::updateHome(now, connectedCount);
+    else display::update(now, lines);
 }
 
 void serialInput() {
@@ -876,6 +1437,12 @@ void usbOutput() {
 
 void manageBluetooth(uint32_t now) {
     if (!stackReady) return;
+    if (pairingEnabled && elapsed(now, pairingUntil)) setPairing(false, now);
+    if (approvalActive && elapsed(now, approvalUntil)) answerApproval(false, now);
+    if (deletingBonds) {
+        manageDelete(now);
+        return;
+    }
     if (overflow) {
         logf("ERROR: USB queue overflow; releasing input and disconnecting\r\n");
         queueHead = queueCount = 0;
@@ -922,20 +1489,21 @@ void manageBluetooth(uint32_t now) {
         bleScanNext = false;
         nextScan = now + 250;
     }
-    if (scanning || connecting || freeDevice() < 0 || !elapsed(now, nextScan)) return;
+    if (scanning || connecting || approvalActive || freeDevice() < 0 || !elapsed(now, nextScan)) return;
     for (auto& item : known) {
-        if (item.used && deviceForAddress(item.address) < 0 && elapsed(now, item.retryAt)) {
+        if (item.used && classicBonded(item.address) &&
+            deviceForAddress(item.address) < 0 && elapsed(now, item.retryAt)) {
             item.retryAt = now + kRetryMs;
             beginConnect(item.address);
             return;
         }
-        if (bleScanNext) {
-            gap_set_scan_parameters(1, 48, 48);
-            gap_start_scan();
-            bleScanning = true;
-            bleScanEnd = now + kBleScanMs;
-            return;
-        }
+    }
+    if (bleScanNext || !pairingEnabled) {
+        gap_set_scan_parameters(1, 48, 48);
+        gap_start_scan();
+        bleScanning = true;
+        bleScanEnd = now + kBleScanMs;
+        return;
     }
     candidateValid = false;
     const int status = gap_inquiry_start(3);
@@ -951,11 +1519,14 @@ void manageBluetooth(uint32_t now) {
 
 int main() {
     usb::init();
+    display::init();
     if (cyw43_arch_init() != 0) {
         uint32_t lastLog = 0;
         while (true) {
             usb::poll();
             const uint32_t now = to_ms_since_boot(get_absolute_time());
+            serialInput();
+            userInterface(now);
             if (elapsed(now, lastLog + 3000)) {
                 usb::log("ERROR: wireless module initialization failed\r\n");
                 lastLog = now;
@@ -981,7 +1552,8 @@ int main() {
     hci_set_master_slave_policy(HCI_ROLE_MASTER);
     gap_ssp_set_io_capability(SSP_IO_CAPABILITY_DISPLAY_YES_NO);
     gap_ssp_set_authentication_requirement(SSP_IO_AUTHREQ_MITM_PROTECTION_REQUIRED_GENERAL_BONDING);
-    gap_discoverable_control(1);
+    gap_set_bondable_mode(0);
+    gap_discoverable_control(0);
     hci_set_inquiry_mode(INQUIRY_MODE_RSSI_AND_EIR);
     hci_power_control(HCI_POWER_ON);
     while (true) {
@@ -991,6 +1563,7 @@ int main() {
         const uint32_t now = to_ms_since_boot(get_absolute_time());
         pairingPrompt(now);
         manageBluetooth(now);
+        userInterface(now);
         usbOutput();
         sleep_ms(1);
     }

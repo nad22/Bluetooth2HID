@@ -19,18 +19,20 @@ und stellt deren Eingaben am PC über USB als Tastatur und Maus bereit.
 - Medientasten, zusätzliche Maustasten, horizontales Scrollen, Gamepads und
   Tastatur-LEDs werden nicht übertragen. Geräte mit nicht unterstützten oder
   fehlerhaften HID-Deskriptoren funktionieren möglicherweise nicht.
-- Classic-Inquiry und BLE-Scan wechseln sich ab. Neue BLE-Geräte müssen den
+- Während der Kopplungsfreigabe wechseln sich Classic-Inquiry und BLE-Scan
+  ab. Neue BLE-Geräte müssen den
   HID-Service oder eine HID-Appearance bewerben. Gespeicherte Classic-Geräte
   werden direkt wiederverbunden; BLE-Geräte müssen zur Wiederverbindung
   werben. Gerichtete BLE-Werbung wird anhand gespeicherter Identitäten
   aufgelöst. Die Bridge akzeptiert auch eingehende Classic-HID-Verbindungen.
-- Proprietäre 2,4-GHz-Dongles werden nicht unterstützt. Die frühere
-  ESP32-S3-BLE-Firmware bleibt als separates PlatformIO-Environment vorhanden.
+- Proprietäre 2,4-GHz-Dongles werden nicht unterstützt.
 
-**Sicherheit:** Neue passende Bluetooth-Geräte in Reichweite können
-automatisch eine Verbindung zur Bridge aufbauen und Eingaben am PC erzeugen.
-Es gibt keine erlaubte Geräteliste. Pairing-Bestätigungen erfolgen über den
-seriellen Monitor. BLE-Just-Works-Pairing wird ohne Bestätigung akzeptiert
+**Sicherheit:** Neue Geräte können nur während der ausdrücklich aktivierten,
+auf zwei Minuten begrenzten Kopplungsfreigabe gekoppelt werden. In diesem
+Zeitraum können passende Geräte in Reichweite Verbindungen aufbauen und
+Eingaben am PC erzeugen; es gibt keine manuelle Geräteauswahl. Gespeicherte
+Geräte dürfen sich auch außerhalb dieses Zeitraums wieder verbinden.
+BLE-Just-Works-Pairing wird ohne Bestätigung akzeptiert
 und schützt nicht vor aktiven Angriffen. Für ältere Geräte erlaubt die Bridge
 auch BLE Legacy Pairing; dessen Schutz ist schwächer als bei LE Secure
 Connections. Das Board nur in einer kontrollierten Umgebung betreiben.
@@ -42,10 +44,72 @@ Connections. Das Board nur in einer kontrollierten Umgebung betreiben.
   Board-Konfiguration.
 - USB-C-**Datenkabel** zum PC.
 - PlatformIO Core oder PlatformIO für VS Code.
+- Optional: SSD1306-I²C-OLED mit 128 × 32 Pixeln und Adresse `0x3C` sowie
+  ein Schließertaster. Ohne diese ist die Steuerung über USB-Serial möglich.
 
 Der Standard-Build verwendet das Pico SDK und BTstack. Die Board-Konfiguration
 verwendet für das Funkmodul GPIO36 (Enable), GPIO37 (Daten/IRQ), GPIO38
 (Chip-Select) und GPIO39 (Clock).
+
+## OLED und Taster anschließen
+
+Die folgende Belegung gilt für das RP2350B-Plus-W entsprechend dem
+[Waveshare-Pinout](https://www.waveshare.com/w/upload/4/41/RP2350B-Plus-W-details-inter.png).
+Vor dem Verdrahten USB abziehen und die Beschriftung des eigenen Boards und
+Displays kontrollieren; Pin-Nummern beziehen sich auf die Board-Kontakte.
+
+| Anschluss | Board |
+|---|---|
+| OLED VCC | 3V3(OUT), Pin 36 |
+| OLED GND | GND, z. B. Pin 8 |
+| OLED SDA | GP4 / I2C0 SDA, Pin 6 |
+| OLED SCL | GP5 / I2C0 SCL, Pin 7 |
+| Taster | GP6, Pin 9, gegen GND |
+
+Die Firmware aktiviert einen internen Pull-up am Taster. Das Display und die
+I²C-Pull-ups müssen mit **3,3 V** arbeiten; niemals 5-V-Signale an GPIOs
+anschließen. Falls auf dem OLED-Modul keine passenden I²C-Pull-ups vorhanden
+sind, SDA und SCL jeweils über etwa 4,7 kΩ an 3,3 V anschließen. Andere
+Display-Controller, Abmessungen oder Adressen werden nicht unterstützt.
+Ein fehlendes oder nicht antwortendes OLED wird im seriellen Monitor gemeldet
+und periodisch erneut angesprochen; USB und Bluetooth bleiben bedienbar.
+
+## Bedienung
+
+Aktionen werden nach Entprellung ausgelöst. Neben dem
+externen Taster (GP6) wirkt auch die **BOOT-Taste** des Boards identisch;
+beim Einstecken des USB-Kabels darf sie nicht gedrückt sein (BOOTSEL-Modus).
+
+| Tastendauer | Aktion |
+|---|---|
+| unter 0,5 Sekunden | OK beim Loslassen / Menüpunkt auswählen |
+| ab 0,5 Sekunden | nächster Menüpunkt, direkt während des Haltens (genau einmal) |
+
+Zurück geht es ausschließlich über den Menüpunkt `ZURUECK` oder die jeweilige
+Nein-Auswahl. Ein langer Tastendruck löst keine Zurück-Aktion aus.
+
+Im Menü `KOPPELN` kurz bestätigen: Das OLED bleibt auf einer eigenen Pairing-
+Ansicht mit Suchstatus und Restzeit. Ein kurzer Druck stoppt die Suche. Die
+Bridge sucht bis zu 120 Sekunden nach neuen Geräten. Jedes gefundene neue Gerät
+wird mit seiner Adresse angezeigt und
+verbindet sich nur nach Bestätigung (kurz = Ja; seriell `no` = Nein,
+30 Sekunden ohne Eingabe = Nein; seriell auch `yes`). Es gibt keine
+Autokopplung neuer Geräte. `PAIR STOPPEN` beendet die Freigabe früher.
+Schon gespeicherte Geräte verbinden sich jederzeit automatisch. Zum Löschen
+`ALLE ENTKOPPELN` wählen, mit einem 2-Sekunden-Druck `JA` auswählen und kurz
+bestätigen. Standard ist `NEIN`. Dabei werden alle Geräte getrennt und alle
+gespeicherten Classic- und BLE-Bonds gelöscht; bei einem Timeout wird das
+Löschen abgebrochen und ein Fehler angezeigt. Anschließend die Kopplung
+gegebenenfalls auch auf den Geräten selbst entfernen.
+
+Bei einer numerischen Bestätigungsanfrage den Code mit dem Gerät vergleichen:
+kurz drücken bedeutet Ja; für Nein `no` über die serielle Konsole eingeben.
+Muss eine PIN eingegeben werden, ist weiterhin der serielle Monitor erforderlich. Die
+Die Startseite zeigt ausschließlich die Anzahl verbundener HID-Geräte als
+große, mittig ausgerichtete Zahl.
+Der Bildinhalt bewegt sich zum Einbrennschutz minütlich um einen Pixel
+entlang eines Quadrats mit maximal zwei Pixeln Abstand vom Mittelpunkt. Das
+reduziert statische Belastung, verhindert Einbrennen aber nicht vollständig.
 
 ## Bauen und flashen
 
@@ -80,8 +144,9 @@ Anschluss. Die COM-Port-Nummer kann sich beim Neustart ändern.
    Zeilen senden können; falls erforderlich, eine Terminal-App verwenden.
 2. `status` senden. Die Ausgabe sollte `Bluetooth: ready` und
    `USB: mounted` melden.
-3. Die Bluetooth-Classic- oder BLE-Tastatur oder -Maus in den Pairing-Modus versetzen.
-   Die Bridge sucht automatisch und meldet Verbindung und HID-Deskriptor im
+3. Im OLED-Menü `KOPPELN` auswählen oder im Monitor `pair` senden. Dann die
+   Bluetooth-Classic- oder BLE-Tastatur oder -Maus in den Pairing-Modus versetzen.
+   Die Bridge sucht während der Freigabe und meldet Verbindung und HID-Deskriptor im
    Monitor. Geräte, die bereits anderweitig verbunden sind, müssen eventuell
    zunächst dort getrennt werden.
 4. Bei einer Aufforderung den angezeigten sechsstelligen Code auf der
@@ -93,11 +158,19 @@ Anschluss. Die COM-Port-Nummer kann sich beim Neustart ändern.
 5. Für weitere Geräte den Pairing-Modus nacheinander aktivieren. Vorhandene
    Verbindungen bleiben dabei bestehen, solange freie Plätze verfügbar sind.
 
+Serielle Befehle: `status`, `pair`, `pair off`, `unpair` (danach zur
+Bestätigung `delete yes`), `yes`, `no`, `pin CODE` und `bootsel`.
+Die Löschbestätigung über `delete yes` ist nur nach `unpair` oder bei
+geöffnetem Bestätigungsmenü gültig.
+
 Classic-Link-Keys und BLE-Bonding-Daten werden im Flash gespeichert. Bei
 einer Trennung sucht die Bridge erneut; Classic-Geräte können auch selbst
 eine Wiederverbindung initiieren. Wenn Pairing oder Wiederverbindung scheitert,
 Fehlermeldungen im Monitor beachten und die Kopplung gegebenenfalls auf der
 Tastatur zurücksetzen.
+`status` zeigt außerdem die gespeicherte Bond-Anzahl je Transport; nach einem
+erfolgreichen Pairing meldet der Monitor, ob der Classic-Link-Key vorhanden
+ist beziehungsweise wie viele BLE-Bonds gespeichert sind.
 
 ## Tests
 
@@ -107,6 +180,8 @@ lässt sich mit einem C++11-Compiler testen:
 ```powershell
 g++ -std=c++11 -I include test\test_bridge_state.cpp -o bridge-state-test.exe
 .\bridge-state-test.exe
+g++ -std=c++11 -I include test\test_bridge_controls.cpp -o bridge-controls-test.exe
+.\bridge-controls-test.exe
 ```
 
 Ein erfolgreicher Build und diese Tests ersetzen keinen Praxistest mit den
